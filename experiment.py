@@ -84,3 +84,39 @@ tokens = torch.tensor([tok.encode(SNIPPET)], dtype=torch.long)  # (1, T)
 T      = tokens.shape[1]
 chars  = list(SNIPPET)                       # for x-axis labels
 print(f"\nSnippet ({T} chars): {repr(SNIPPET)}")
+
+# ── Instrumented forward pass ─────────────────────────────────────────────────
+# Reproduces TransformerLM.forward() exactly, capturing intermediate tensors.
+# Nothing is changed in the model; we only save copies at key points.
+@torch.no_grad()
+def forward_with_cache(model, tokens):
+    """
+    Returns (logits, cache) where cache holds:
+      'embed'    : initial embedding + positional encoding  (1, T, d_model)
+      'resid_l'  : residual stream after block l            (1, T, d_model)
+      'attn_l'   : attention delta  in block l              (1, T, d_model)
+      'ffn_l'    : FFN delta        in block l              (1, T, d_model)
+    """
+    _, T = tokens.shape
+    mask = model.causal_mask[:, :, :T, :T]
+
+    h = model.pos_enc(model.token_emb(tokens))   # (1, T, d_model)
+    cache = {"embed": h.clone()}
+
+    for i, block in enumerate(model.blocks):
+        attn_out, _ = block.attn(block.ln1(h), mask)
+        h = h + attn_out
+        cache[f"attn_{i}"] = attn_out.clone()
+
+        ffn_out = block.ffn(block.ln2(h))
+        h = h + ffn_out
+        cache[f"ffn_{i}"] = ffn_out.clone()
+
+        cache[f"resid_{i}"] = h.clone()
+
+    logits = model.unembed(model.ln_final(h))     # (1, T, vocab)
+    cache["final_resid"] = h.clone()
+    return logits, cache
+
+logits, cache = forward_with_cache(model, tokens)
+print("  Instrumented forward pass: OK")
