@@ -141,3 +141,23 @@ lens_correct = np.zeros((len(lens_stages), T - 1))
 for si, lp in enumerate(lens_logprobs):
     for t, cid in enumerate(correct_ids):
         lens_correct[si, t] = lp[t, cid].item()
+
+# ── Direct Logit Attribution ──────────────────────────────────────────────────
+# Project each component's delta directly through W_U (bypasses LN).
+# W_U shape: (vocab, d_model).  DLA(v) = delta @ W_U[v, :]
+W_U = model.unembed.weight.detach()   # (vocab, d_model)
+
+component_names = ["embed"] + [f"attn_{l}" for l in range(N_LAYERS)] \
+                             + [f"ffn_{l}"  for l in range(N_LAYERS)]
+# Sort in layer order: embed, attn_0, ffn_0, attn_1, ffn_1, ...
+component_names = ["embed"]
+for l in range(N_LAYERS):
+    component_names += [f"attn_{l}", f"ffn_{l}"]
+
+# DLA at each (component, position t) for the correct next token at t
+dla_grid = np.zeros((len(component_names), T - 1))
+for ci, name in enumerate(component_names):
+    delta = cache[name][0]              # (T, d_model)
+    dla_logits = delta @ W_U.T          # (T, vocab)
+    for t, cid in enumerate(correct_ids):
+        dla_grid[ci, t] = dla_logits[t, cid].item()
