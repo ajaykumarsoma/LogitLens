@@ -120,3 +120,24 @@ def forward_with_cache(model, tokens):
 
 logits, cache = forward_with_cache(model, tokens)
 print("  Instrumented forward pass: OK")
+
+# ── Logit Lens ────────────────────────────────────────────────────────────────
+# At each layer, apply ln_final + W_U to the intermediate residual stream.
+# Use the model's own final LN — this is the standard logit lens approximation.
+def logit_lens(resid):
+    """resid: (1, T, d_model) → log-probs: (T, vocab)"""
+    return F.log_softmax(model.unembed(model.ln_final(resid))[0], dim=-1)
+
+# Collect lens predictions at embed, after each block, and at final output
+lens_stages = ["embed"] + [f"after L{l}" for l in range(N_LAYERS)]
+lens_logprobs = []
+for stage, key in zip(lens_stages, ["embed"] + [f"resid_{l}" for l in range(N_LAYERS)]):
+    lens_logprobs.append(logit_lens(cache[key]))   # each: (T, vocab)
+
+# For each position t (0..T-2), extract log-prob of the CORRECT next character
+# (the character at position t+1 is what the model should predict at position t)
+correct_ids = tokens[0, 1:].tolist()   # (T-1,)  ground-truth next chars
+lens_correct = np.zeros((len(lens_stages), T - 1))
+for si, lp in enumerate(lens_logprobs):
+    for t, cid in enumerate(correct_ids):
+        lens_correct[si, t] = lp[t, cid].item()
