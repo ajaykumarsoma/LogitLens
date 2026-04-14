@@ -161,3 +161,153 @@ for ci, name in enumerate(component_names):
     dla_logits = delta @ W_U.T          # (T, vocab)
     for t, cid in enumerate(correct_ids):
         dla_grid[ci, t] = dla_logits[t, cid].item()
+
+# ── Plot 1: Logit Lens Heatmap ────────────────────────────────────────────────
+# Rows = lens stages (embed → L0 → L1 → L2 → L3)
+# Columns = token positions 0..T-2
+# Color = log-probability of correct next character (warmer = more confident)
+x_labels = [repr(c)[1:-1] for c in chars[:-1]]   # escape special chars neatly
+
+fig, ax = plt.subplots(figsize=(16, 4))
+im = ax.imshow(lens_correct, aspect="auto", cmap="Blues",
+               vmin=np.percentile(lens_correct, 5), vmax=0.0, origin="upper")
+plt.colorbar(im, ax=ax, label="log P(correct next char)   [0 = certain, more negative = uncertain]")
+ax.set_xticks(range(T - 1))
+ax.set_xticklabels(x_labels, fontsize=7, rotation=45, ha="right")
+ax.set_yticks(range(len(lens_stages)))
+ax.set_yticklabels(lens_stages, fontsize=9)
+ax.set_xlabel("Current token (model predicts the NEXT character)", fontsize=11)
+ax.set_ylabel("Layer at which prediction is read", fontsize=11)
+ax.set_title(
+    f"Logit Lens — MinimalTransformer on Shakespeare\n"
+    f"Snippet: {repr(SNIPPET[:20])}...   "
+    f"Color = log P(correct next char) after each layer\n"
+    "(darker blue = higher confidence in the correct character)",
+    fontsize=11,
+)
+plt.tight_layout()
+p1 = os.path.join(PLOTS_DIR, "logit_lens.png")
+fig.savefig(p1, dpi=150, bbox_inches="tight"); plt.close(fig)
+print(f"\nSaved → {p1}")
+
+# ── Plot 2: DLA Heatmap ───────────────────────────────────────────────────────
+# Rows = components (embed, attn_0, ffn_0, …, attn_3, ffn_3)
+# Columns = token positions
+# Color = contribution of that component to the correct next char's logit
+# (blue = pushes toward correct prediction; red = pushes away)
+fig, ax = plt.subplots(figsize=(16, 5))
+vabs = np.percentile(np.abs(dla_grid), 95)
+im = ax.imshow(dla_grid, aspect="auto", cmap="RdBu",
+               vmin=-vabs, vmax=vabs, origin="upper")
+plt.colorbar(im, ax=ax, label="DLA contribution to correct-next-char logit  "
+                               "(blue = pushes toward correct, red = pushes away)")
+ax.set_xticks(range(T - 1))
+ax.set_xticklabels(x_labels, fontsize=7, rotation=45, ha="right")
+ax.set_yticks(range(len(component_names)))
+ax.set_yticklabels(component_names, fontsize=9)
+ax.set_xlabel("Current token position", fontsize=11)
+ax.set_ylabel("Model component", fontsize=11)
+ax.set_title(
+    "Direct Logit Attribution (DLA) — MinimalTransformer\n"
+    "DLA(component, t) = Δ_component[t] @ W_U[correct_next_char]  "
+    "(linear approx; bypasses LayerNorm — see README)\n"
+    "Blue = component pushes toward the correct prediction  |  "
+    "Red = pushes against it",
+    fontsize=11,
+)
+plt.tight_layout()
+p2 = os.path.join(PLOTS_DIR, "dla_heatmap.png")
+fig.savefig(p2, dpi=150, bbox_inches="tight"); plt.close(fig)
+print(f"Saved → {p2}")
+
+# ── Plot 3: Prediction Evolution at interesting positions ─────────────────────
+# For 4 selected positions, show how the top-3 predicted characters change
+# across layers. Positions chosen for variety:
+#   - after 'F' (pos 0): expect 'i', 'r', 'a' in early layers
+#   - after ':' (pos 14): expect newline '\n'
+#   - after '\n' (pos 15): expect 'B'
+#   - after ' ' (pos 23): expect common word-start chars
+interesting = [0, 14, 15, 23]
+top_k = 3
+
+fig, axes = plt.subplots(1, len(interesting), figsize=(14, 5), sharey=False)
+stage_labels = ["embed", "L0", "L1", "L2", "L3"]
+
+for ax, pos in zip(axes, interesting):
+    ctx_char = repr(chars[pos])[1:-1]
+    true_next = repr(chars[pos + 1])[1:-1] if pos + 1 < T else "?"
+
+    # Collect top-k predictions at this position across layers
+    topk_by_stage = []
+    for si, lp in enumerate(lens_logprobs):
+        probs = lp[pos].exp()          # (vocab,)
+        top_idx = probs.topk(top_k).indices.tolist()
+        top_chars = [repr(tok.itos[i])[1:-1] for i in top_idx]
+        top_probs = [probs[i].item()    for i in top_idx]
+        topk_by_stage.append(list(zip(top_chars, top_probs)))
+
+    # Plot as grouped bars (one group per layer stage)
+    colors_k = ["#2563eb", "#f59e0b", "#10b981"]
+    n_stages  = len(stage_labels)
+    x = np.arange(n_stages)
+    width = 0.22
+    for ki in range(top_k):
+        probs_ki = [topk_by_stage[si][ki][1] for si in range(n_stages)]
+        ax.bar(x + ki * width, probs_ki, width,
+               label=f"Rank {ki+1}", color=colors_k[ki], alpha=0.85)
+
+    # Annotate with character labels
+    for si in range(n_stages):
+        for ki in range(top_k):
+            ch, pr = topk_by_stage[si][ki]
+            ax.text(si + ki * width, pr + 0.01, ch,
+                    ha="center", va="bottom", fontsize=7, rotation=45)
+
+    ax.set_xticks(x + width)
+    ax.set_xticklabels(stage_labels, fontsize=9)
+    ax.set_ylim(0, 1.05)
+    ax.set_title(f"After '{ctx_char}' (pos {pos})\nCorrect next: '{true_next}'",
+                 fontsize=10)
+    ax.set_ylabel("P(char)" if pos == interesting[0] else "", fontsize=10)
+    ax.grid(axis="y", alpha=0.3)
+
+axes[0].legend(fontsize=8, loc="upper right")
+fig.suptitle(
+    "Prediction Evolution Across Layers — Top-3 predicted chars at each stage\n"
+    "(embed only → after L0 → L1 → L2 → L3)",
+    fontsize=12,
+)
+plt.tight_layout()
+p3 = os.path.join(PLOTS_DIR, "prediction_evolution.png")
+fig.savefig(p3, dpi=150, bbox_inches="tight"); plt.close(fig)
+print(f"Saved → {p3}")
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+print()
+print("=" * 60)
+print("EXPERIMENT COMPLETE")
+print("=" * 60)
+
+# Which component has the largest average DLA toward correct predictions?
+avg_dla = dla_grid.mean(axis=1)
+ranked  = sorted(zip(avg_dla, component_names), reverse=True)
+print("\nComponents ranked by mean DLA contribution to correct next char:")
+for score, name in ranked:
+    bar = "█" * int(abs(score) * 8) if score > 0 else "▒" * int(abs(score) * 8)
+    sign = "+" if score > 0 else ""
+    print(f"  {name:10s}  {sign}{score:+.3f}  {bar}")
+
+# Logit lens: at which layer does the model first become confident (logP > -1)?
+print("\nLayer at which log P(correct) first exceeds -1.0 (confident), per position:")
+for t, cid in list(enumerate(correct_ids))[:15]:
+    for si in range(len(lens_stages)):
+        if lens_correct[si, t] > -1.0:
+            print(f"  pos={t} '{chars[t]}→{tok.itos[cid]}'  first confident at: {lens_stages[si]}")
+            break
+    else:
+        print(f"  pos={t} '{chars[t]}→{tok.itos[cid]}'  never confident (max logP={lens_correct[:, t].max():.2f})")
+
+print(f"\nPlots saved to {PLOTS_DIR}/")
+print("  1. logit_lens.png         — P(correct next char) at each layer × position")
+print("  2. dla_heatmap.png        — which component drives each character prediction")
+print("  3. prediction_evolution.png — how top-3 predictions change across layers")
